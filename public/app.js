@@ -1,6 +1,8 @@
 let activeBucket = 'bucket-akademik';
 let activeFolder = '';
 let contentsController = null;
+let searchTimer = null;
+let searchController = null;
 const contentsCache = new Map();
 
 const bucketListEl = document.getElementById('bucketList');
@@ -14,6 +16,8 @@ const dropZoneEl = document.getElementById('dropZone');
 const searchInputEl = document.getElementById('searchInput');
 const searchSectionEl = document.getElementById('searchSection');
 const searchResultsEl = document.getElementById('searchResults');
+const btnUploadFileEl = document.getElementById('btnUploadFile');
+const btnNewFolderEl = document.getElementById('btnNewFolder');
 
 function formatBytes(bytes) {
   if (!bytes) return '0 B';
@@ -162,24 +166,35 @@ async function handleUpload(fileList) {
   }
   if (!fileList || !fileList.length) return;
 
-  const formData = new FormData();
-  formData.append('folder', activeFolder);
-  for (const file of fileList) {
-    formData.append('files', file);
-  }
+  const originalBtnText = btnUploadFileEl.textContent;
+  btnUploadFileEl.disabled = true;
+  btnUploadFileEl.textContent = 'Mengunggah...';
 
-  const res = await fetch(`/api/buckets/${encodeURIComponent(activeBucket)}/upload`, {
-    method: 'POST',
-    body: formData
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    alert(data.error || 'Gagal mengunggah file.');
-    return;
+  try {
+    const formData = new FormData();
+    formData.append('folder', activeFolder);
+    for (const file of fileList) {
+      formData.append('files', file);
+    }
+
+    const res = await fetch(`/api/buckets/${encodeURIComponent(activeBucket)}/upload`, {
+      method: 'POST',
+      body: formData
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.error || 'Gagal mengunggah file.');
+      return;
+    }
+
+    fileInputEl.value = '';
+    contentsCache.clear();
+    await fetchContents({ forceNetwork: true });
+    fetchBuckets();
+  } finally {
+    btnUploadFileEl.disabled = false;
+    btnUploadFileEl.textContent = originalBtnText;
   }
-  fileInputEl.value = '';
-  contentsCache.clear();
-  await refreshView();
 }
 
 document.getElementById('btnCreateBucket').addEventListener('click', async () => {
@@ -217,24 +232,33 @@ document.getElementById('btnDeleteBucket').addEventListener('click', async () =>
   await refreshView();
 });
 
-document.getElementById('btnNewFolder').addEventListener('click', async () => {
+btnNewFolderEl.addEventListener('click', async () => {
   if (!activeBucket) return;
   const folderName = prompt('Masukkan nama folder baru:');
   if (!folderName) return;
 
-  const res = await fetch(`/api/buckets/${encodeURIComponent(activeBucket)}/folders`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ parentFolder: activeFolder, folderName })
-  });
-  const data = await res.json();
-  if (!res.ok) return alert(data.error);
+  const originalText = btnNewFolderEl.textContent;
+  btnNewFolderEl.disabled = true;
+  btnNewFolderEl.textContent = 'Membuat...';
 
-  contentsCache.delete(getCacheKey(activeBucket, activeFolder));
-  await fetchContents({ forceNetwork: true });
+  try {
+    const res = await fetch(`/api/buckets/${encodeURIComponent(activeBucket)}/folders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentFolder: activeFolder, folderName })
+    });
+    const data = await res.json();
+    if (!res.ok) return alert(data.error);
+
+    contentsCache.delete(getCacheKey(activeBucket, activeFolder));
+    await fetchContents({ forceNetwork: true });
+  } finally {
+    btnNewFolderEl.disabled = false;
+    btnNewFolderEl.textContent = originalText;
+  }
 });
 
-document.getElementById('btnUploadFile').addEventListener('click', () => {
+btnUploadFileEl.addEventListener('click', () => {
   fileInputEl.click();
 });
 
@@ -265,33 +289,51 @@ dropZoneEl.addEventListener('drop', (e) => {
   handleUpload(e.dataTransfer.files);
 });
 
-searchInputEl.addEventListener('input', async () => {
+searchInputEl.addEventListener('input', () => {
   const q = searchInputEl.value.trim();
+  clearTimeout(searchTimer);
+
+  if (searchController) {
+    searchController.abort();
+  }
+
   if (!q) {
     searchSectionEl.classList.add('hidden');
     searchResultsEl.innerHTML = '';
     return;
   }
 
-  const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
-  const data = await res.json();
-  searchSectionEl.classList.remove('hidden');
+  searchTimer = setTimeout(async () => {
+    searchController = new AbortController();
+    searchSectionEl.classList.remove('hidden');
+    searchResultsEl.innerHTML = `<p class="item-meta">Mencari "${q}"...</p>`;
 
-  if (!data.results.length) {
-    searchResultsEl.innerHTML = `<p class="item-meta">Tidak ditemukan file dengan kata kunci "${q}".</p>`;
-    return;
-  }
+    try {
+      const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`, {
+        signal: searchController.signal
+      });
+      const data = await res.json();
 
-  searchResultsEl.innerHTML = data.results
-    .map(
-      (item) => `
-      <div class="search-row">
-        <a class="item-link" href="${item.url}" target="_blank" rel="noopener">${item.name}</a>
-        <span class="item-meta"> — ${item.bucket}/${item.folder} (${formatBytes(item.size)})</span>
-      </div>
-    `
-    )
-    .join('');
+      if (!data.results.length) {
+        searchResultsEl.innerHTML = `<p class="item-meta">Tidak ditemukan file dengan kata kunci "${q}".</p>`;
+        return;
+      }
+
+      searchResultsEl.innerHTML = data.results
+        .map(
+          (item) => `
+          <div class="search-row">
+            <a class="item-link" href="${item.url}" target="_blank" rel="noopener">${item.name}</a>
+            <span class="item-meta"> — ${item.bucket}/${item.folder} (${formatBytes(item.size)})</span>
+          </div>
+        `
+        )
+        .join('');
+    } catch (err) {
+      if (err.name === 'AbortError') return;
+      searchResultsEl.innerHTML = `<p class="item-meta">Gagal memuat hasil pencarian.</p>`;
+    }
+  }, 250);
 });
 
 document.getElementById('btnClearSearch').addEventListener('click', () => {

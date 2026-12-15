@@ -110,32 +110,36 @@ async function collectAllObjectKeys(prefix) {
   const keys = [];
   const entries = await listAllEntries(prefix);
 
-  for (const item of entries) {
-    if (!item.id) {
-      const childPrefix = prefix ? `${prefix}/${item.name}` : item.name;
-      const nested = await collectAllObjectKeys(childPrefix);
-      keys.push(...nested);
-    } else {
-      const fullKey = prefix ? `${prefix}/${item.name}` : item.name;
-      keys.push(fullKey);
-    }
-  }
+  await Promise.all(
+    entries.map(async (item) => {
+      if (!item.id) {
+        const childPrefix = prefix ? `${prefix}/${item.name}` : item.name;
+        const nested = await collectAllObjectKeys(childPrefix);
+        keys.push(...nested);
+      } else {
+        const fullKey = prefix ? `${prefix}/${item.name}` : item.name;
+        keys.push(fullKey);
+      }
+    })
+  );
   return keys;
 }
 
 async function getPrefixSize(prefix) {
-  let total = 0;
   const entries = await listAllEntries(prefix);
-
-  for (const item of entries) {
-    if (!item.id) {
-      const childPrefix = prefix ? `${prefix}/${item.name}` : item.name;
-      total += await getPrefixSize(childPrefix);
-    } else if (item.name !== KEEPER_FILE) {
-      total += Number(item.metadata?.size || 0);
-    }
-  }
-  return total;
+  const sizes = await Promise.all(
+    entries.map(async (item) => {
+      if (!item.id) {
+        const childPrefix = prefix ? `${prefix}/${item.name}` : item.name;
+        return getPrefixSize(childPrefix);
+      }
+      if (item.name !== KEEPER_FILE) {
+        return Number(item.metadata?.size || 0);
+      }
+      return 0;
+    })
+  );
+  return sizes.reduce((acc, s) => acc + s, 0);
 }
 
 function parseEntriesToDirectory(entries, cleanBucket, cleanFolder) {
@@ -170,11 +174,14 @@ function parseEntriesToDirectory(entries, cleanBucket, cleanFolder) {
 
 async function searchRecursive(prefix, bucketName, relFolder, keyword, matches) {
   const entries = await listAllEntries(prefix);
+  const subPromises = [];
 
   for (const item of entries) {
     const childRel = relFolder ? `${relFolder}/${item.name}` : item.name;
     if (!item.id) {
-      await searchRecursive(`${prefix}/${item.name}`, bucketName, childRel, keyword, matches);
+      subPromises.push(
+        searchRecursive(`${prefix}/${item.name}`, bucketName, childRel, keyword, matches)
+      );
     } else if (item.name !== KEEPER_FILE && item.name.toLowerCase().includes(keyword)) {
       const parts = childRel.split('/');
       const fileName = parts[parts.length - 1];
@@ -192,6 +199,8 @@ async function searchRecursive(prefix, bucketName, relFolder, keyword, matches) 
       });
     }
   }
+
+  await Promise.all(subPromises);
 }
 
 async function ensureDefaultStructure() {
@@ -202,21 +211,25 @@ async function ensureDefaultStructure() {
     const rootEntries = await listAllEntries('');
     const existingBuckets = new Set(rootEntries.filter((i) => !i.id).map((i) => i.name));
 
-    for (const [bucketName, folders] of Object.entries(DEFAULT_STRUCTURE)) {
-      const cleanBucket = sanitizeSegment(bucketName);
-      if (!existingBuckets.has(cleanBucket)) {
-        await putKeeper(cleanBucket);
-      }
-      const subEntries = await listAllEntries(cleanBucket);
-      const existingFolders = new Set(subEntries.filter((i) => !i.id).map((i) => i.name));
-
-      for (const folderName of folders) {
-        const cleanFolder = sanitizeSegment(folderName);
-        if (!existingFolders.has(cleanFolder)) {
-          await putKeeper(`${cleanBucket}/${cleanFolder}`);
+    await Promise.all(
+      Object.entries(DEFAULT_STRUCTURE).map(async ([bucketName, folders]) => {
+        const cleanBucket = sanitizeSegment(bucketName);
+        if (!existingBuckets.has(cleanBucket)) {
+          await putKeeper(cleanBucket);
         }
-      }
-    }
+        const subEntries = await listAllEntries(cleanBucket);
+        const existingFolders = new Set(subEntries.filter((i) => !i.id).map((i) => i.name));
+
+        await Promise.all(
+          folders.map(async (folderName) => {
+            const cleanFolder = sanitizeSegment(folderName);
+            if (!existingFolders.has(cleanFolder)) {
+              await putKeeper(`${cleanBucket}/${cleanFolder}`);
+            }
+          })
+        );
+      })
+    );
   } catch (err) {
     defaultSeeded = false;
     throw err;
@@ -259,7 +272,6 @@ app.get('/api/buckets', async (req, res, next) => {
     const rootEntries = await listAllEntries('');
     const bucketDirs = rootEntries.filter((d) => !d.id);
 
-    let totalBytes = 0;
     const buckets = await Promise.all(
       bucketDirs.map(async (d) => {
         const size = await getPrefixSize(d.name);
@@ -267,7 +279,7 @@ app.get('/api/buckets', async (req, res, next) => {
       })
     );
 
-    totalBytes = buckets.reduce((acc, b) => acc + b.size, 0);
+    const totalBytes = buckets.reduce((acc, b) => acc + b.size, 0);
     res.json({ buckets, totalBytes });
   } catch (err) {
     next(err);
@@ -341,19 +353,27 @@ app.post('/api/buckets/:bucket/folders', async (req, res, next) => {
     const folderName = sanitizeSegment(req.body.folderName);
 
     if (!folderName) return res.status(400).json({ error: 'Nama folder wajib diisi.' });
-    if (!(await bucketExists(bucket))) {
-      return res.status(404).json({ error: 'Bucket tidak ditemukan.' });
-    }
-    if (parentFolder && !(await folderExists(bucket, parentFolder))) {
-      return res.status(404).json({ error: 'Folder induk tidak ditemukan.' });
+    if (!bucket) return res.status(400).json({ error: 'Nama bucket tidak valid.' });
+
+    const parentPrefix = parentFolder ? `${bucket}/${parentFolder}` : bucket;
+    const siblingEntries = await listAllEntries(parentPrefix);
+
+    if (siblingEntries.length === 0) {
+      const exists = parentFolder
+        ? await folderExists(bucket, parentFolder)
+        : await bucketExists(bucket);
+      if (!exists) {
+        return res.status(404).json({
+          error: parentFolder ? 'Folder induk tidak ditemukan.' : 'Bucket tidak ditemukan.'
+        });
+      }
     }
 
-    const targetRel = parentFolder ? `${parentFolder}/${folderName}` : folderName;
-    if (await folderExists(bucket, targetRel)) {
+    if (siblingEntries.some((item) => item.name === folderName && !item.id)) {
       return res.status(409).json({ error: 'Folder sudah ada.' });
     }
 
-    await putKeeper(`${bucket}/${targetRel}`);
+    await putKeeper(`${parentPrefix}/${folderName}`);
     res.status(201).json({ folder: folderName });
   } catch (err) {
     next(err);
@@ -376,26 +396,29 @@ app.post('/api/buckets/:bucket/upload', upload.array('files'), async (req, res, 
     const bucket = sanitizeSegment(req.params.bucket);
     const relFolder = normalizeRelPath(req.body.folder);
 
-    if (!(await bucketExists(bucket))) {
-      return res.status(404).json({ error: 'Bucket tidak ditemukan.' });
-    }
-    if (relFolder && !(await folderExists(bucket, relFolder))) {
-      return res.status(404).json({ error: 'Folder tidak ditemukan.' });
+    if (!bucket) {
+      return res.status(400).json({ error: 'Nama bucket tidak valid.' });
     }
 
-    const uploadedNames = [];
-    for (const file of req.files || []) {
-      const safeName = sanitizeSegment(file.originalname);
-      const prefix = relFolder ? `${bucket}/${relFolder}` : bucket;
-      const objectKey = `${prefix}/${safeName}`;
-
-      const { error } = await storage().upload(objectKey, file.buffer, {
-        contentType: file.mimetype || 'application/octet-stream',
-        upsert: true
-      });
-      if (error) return res.status(500).json({ error: error.message });
-      uploadedNames.push(safeName);
+    const files = req.files || [];
+    if (!files.length) {
+      return res.status(400).json({ error: 'Pilih minimal satu file untuk diunggah.' });
     }
+
+    const prefix = relFolder ? `${bucket}/${relFolder}` : bucket;
+
+    const uploadedNames = await Promise.all(
+      files.map(async (file) => {
+        const safeName = sanitizeSegment(file.originalname);
+        const objectKey = `${prefix}/${safeName}`;
+        const { error } = await storage().upload(objectKey, file.buffer, {
+          contentType: file.mimetype || 'application/octet-stream',
+          upsert: true
+        });
+        if (error) throw new Error(error.message);
+        return safeName;
+      })
+    );
 
     res.json({ uploaded: uploadedNames });
   } catch (err) {
@@ -412,9 +435,9 @@ app.get('/api/search', async (req, res, next) => {
     const rootEntries = await listAllEntries('');
     const bucketDirs = rootEntries.filter((d) => !d.id);
 
-    for (const b of bucketDirs) {
-      await searchRecursive(b.name, b.name, '', keyword, matches);
-    }
+    await Promise.all(
+      bucketDirs.map((b) => searchRecursive(b.name, b.name, '', keyword, matches))
+    );
 
     res.json({ query: keyword, results: matches });
   } catch (err) {

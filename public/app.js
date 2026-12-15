@@ -1,5 +1,6 @@
 let activeBucket = 'bucket-akademik';
 let activeFolder = '';
+let contentsController = null;
 
 const bucketListEl = document.getElementById('bucketList');
 const usageSummaryEl = document.getElementById('usageSummary');
@@ -21,6 +22,21 @@ function formatBytes(bytes) {
   return `${idx === 0 ? val : val.toFixed(1)} ${units[idx]}`;
 }
 
+function updateHeaderInfo() {
+  activeBucketEl.textContent = activeBucket || '(Tidak ada bucket)';
+  activePathEl.textContent = activeFolder ? `/${activeFolder}/` : '/';
+  dropTargetEl.textContent = activeBucket
+    ? `${activeBucket}/${activeFolder ? activeFolder + '/' : ''}`
+    : '(pilih bucket dulu)';
+}
+
+function highlightActiveBucket() {
+  const items = bucketListEl.querySelectorAll('.bucket-item');
+  items.forEach((el) => {
+    el.classList.toggle('active', el.dataset.bucket === activeBucket);
+  });
+}
+
 async function fetchBuckets() {
   const res = await fetch('/api/buckets');
   const data = await res.json();
@@ -33,12 +49,19 @@ async function fetchBuckets() {
   bucketListEl.innerHTML = '';
   for (const b of data.buckets) {
     const li = document.createElement('li');
+    li.dataset.bucket = b.name;
     li.className = `bucket-item ${b.name === activeBucket ? 'active' : ''}`;
     li.innerHTML = `<span>${b.name}</span><span>${formatBytes(b.size)}</span>`;
     li.addEventListener('click', () => {
+      if (activeBucket === b.name && !activeFolder) {
+        fetchContents();
+        return;
+      }
       activeBucket = b.name;
       activeFolder = '';
-      refreshView();
+      highlightActiveBucket();
+      updateHeaderInfo();
+      fetchContents();
     });
     bucketListEl.appendChild(li);
   }
@@ -47,61 +70,69 @@ async function fetchBuckets() {
 }
 
 async function fetchContents() {
-  activeBucketEl.textContent = activeBucket || '(Tidak ada bucket)';
-  activePathEl.textContent = activeFolder ? `/${activeFolder}/` : '/';
-  dropTargetEl.textContent = activeBucket
-    ? `${activeBucket}/${activeFolder ? activeFolder + '/' : ''}`
-    : '(pilih bucket dulu)';
+  updateHeaderInfo();
 
   if (!activeBucket) {
     browserContentEl.innerHTML = `<div class="empty-box">Belum ada bucket. Klik tombol "Buat bucket".</div>`;
     return;
   }
 
-  const url = `/api/buckets/${encodeURIComponent(activeBucket)}/contents?folder=${encodeURIComponent(activeFolder)}`;
-  const res = await fetch(url);
-  const data = await res.json();
-
-  if (!res.ok) {
-    browserContentEl.innerHTML = `<div class="empty-box">${data.error}</div>`;
-    return;
+  if (contentsController) {
+    contentsController.abort();
   }
+  contentsController = new AbortController();
 
-  if (!data.folders.length && !data.files.length) {
-    browserContentEl.innerHTML = `<div class="empty-box">Folder ini kosong. Unggah file atau buat folder baru.</div>`;
-    return;
+  browserContentEl.innerHTML = `<div class="empty-box">Memuat isi ${activeBucket}...</div>`;
+
+  try {
+    const url = `/api/buckets/${encodeURIComponent(activeBucket)}/contents?folder=${encodeURIComponent(activeFolder)}`;
+    const res = await fetch(url, { signal: contentsController.signal });
+    const data = await res.json();
+
+    if (!res.ok) {
+      browserContentEl.innerHTML = `<div class="empty-box">${data.error || 'Gagal memuat isi folder.'}</div>`;
+      return;
+    }
+
+    if (!data.folders.length && !data.files.length) {
+      browserContentEl.innerHTML = `<div class="empty-box">Folder ini kosong. Unggah file atau buat folder baru.</div>`;
+      return;
+    }
+
+    const grid = document.createElement('div');
+    grid.className = 'items-grid';
+
+    for (const folder of data.folders) {
+      const card = document.createElement('div');
+      card.className = 'item-card folder-card';
+      card.innerHTML = `
+        <strong>Folder: ${folder.name}</strong>
+        <span class="item-meta">Direktori</span>
+      `;
+      card.addEventListener('click', () => {
+        activeFolder = folder.path;
+        fetchContents();
+      });
+      grid.appendChild(card);
+    }
+
+    for (const file of data.files) {
+      const card = document.createElement('div');
+      card.className = 'item-card';
+      card.innerHTML = `
+        <strong>${file.name}</strong>
+        <span class="item-meta">${formatBytes(file.size)}</span>
+        <a class="item-link" href="${file.url}" target="_blank" rel="noopener">Buka / Unduh file</a>
+      `;
+      grid.appendChild(card);
+    }
+
+    browserContentEl.innerHTML = '';
+    browserContentEl.appendChild(grid);
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    browserContentEl.innerHTML = `<div class="empty-box">Terjadi gangguan jaringan saat memuat data.</div>`;
   }
-
-  const grid = document.createElement('div');
-  grid.className = 'items-grid';
-
-  for (const folder of data.folders) {
-    const card = document.createElement('div');
-    card.className = 'item-card folder-card';
-    card.innerHTML = `
-      <strong>Folder: ${folder.name}</strong>
-      <span class="item-meta">Direktori</span>
-    `;
-    card.addEventListener('click', () => {
-      activeFolder = folder.path;
-      fetchContents();
-    });
-    grid.appendChild(card);
-  }
-
-  for (const file of data.files) {
-    const card = document.createElement('div');
-    card.className = 'item-card';
-    card.innerHTML = `
-      <strong>${file.name}</strong>
-      <span class="item-meta">${formatBytes(file.size)}</span>
-      <a class="item-link" href="${file.url}" target="_blank" rel="noopener">Buka / Unduh file</a>
-    `;
-    grid.appendChild(card);
-  }
-
-  browserContentEl.innerHTML = '';
-  browserContentEl.appendChild(grid);
 }
 
 async function handleUpload(fileList) {

@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bucket Storage - Cloud Computing</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <h1>Bucket Storage</h1>
+        <p class="subtitle">Penyimpanan Cloud Akademik</p>
+      </div>
+      <button id="btnCreateBucket" class="btn btn-primary full">Buat bucket</button>
+      <ul id="bucketList" class="bucket-list"></ul>
+      <div id="usageSummary" class="usage-summary">Total terpakai 0 B di 0 bucket</div>
+    </aside>
+
+    <main class="workspace">
+      <header class="toolbar">
+        <div class="location-info">
+          <span id="activeBucket" class="bucket-title">-</span>
+          <span id="activePath" class="folder-path" title="Klik untuk kembali ke folder induk">/</span>
+        </div>
+
+        <div class="toolbar-actions">
+          <input id="searchInput" type="search" placeholder="Cari nama..." aria-label="Cari nama file" />
+          <button id="btnNewFolder" class="btn btn-light">Folder baru</button>
+          <button id="btnUploadFile" class="btn btn-primary">Unggah file</button>
+          <button id="btnDeleteBucket" class="btn btn-danger">Hapus bucket</button>
+          <input id="fileInput" type="file" accept=".pdf,.docx,.xlsx,.jpg,.jpeg" multiple hidden />
+        </div>
+      </header>
+
+      <div id="dropZone" class="drop-zone">
+        Seret file ke sini untuk mengunggah ke <strong id="dropTarget">-</strong>
+      </div>
+
+      <section id="searchSection" class="panel hidden">
+        <div class="panel-head">
+          <h2>Hasil Pencarian</h2>
+          <button id="btnClearSearch" class="btn btn-light btn-sm">Tutup</button>
+        </div>
+        <div id="searchResults"></div>
+      </section>
+
+      <section id="browserSection" class="panel">
+        <div id="browserContent"></div>
+      </section>
+    </main>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

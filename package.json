@@ -1,0 +1,13 @@
+{
+  "name": "bucket-storage-unpam",
+  "version": "1.0.0",
+  "description": "Aplikasi Simulasi Bucket Storage Institusi Pendidikan - UAS Cloud Computing UNPAM",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.0",
+    "multer": "^1.4.5-lts.1"
+  }
+}

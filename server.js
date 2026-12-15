@@ -5,7 +5,9 @@ const path = require('path');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const STORAGE_ROOT = path.join(__dirname, 'storage');
+const STORAGE_ROOT = process.env.VERCEL
+  ? path.join('/tmp', 'storage')
+  : path.join(__dirname, 'storage');
 
 const ALLOWED_EXTENSIONS = new Set(['.pdf', '.docx', '.xlsx', '.jpg', '.jpeg']);
 

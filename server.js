@@ -1,15 +1,26 @@
+require('dotenv').config();
 const express = require('express');
 const multer = require('multer');
-const fs = require('fs');
 const path = require('path');
+const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const STORAGE_ROOT = process.env.VERCEL
-  ? path.join('/tmp', 'storage')
-  : path.join(__dirname, 'storage');
+
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const SUPABASE_BUCKET = process.env.SUPABASE_BUCKET || 'bucket-storage-files';
+
+if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+  console.error('Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY environment variables.');
+}
+
+const supabase = createClient(SUPABASE_URL || '', SUPABASE_SERVICE_ROLE_KEY || '', {
+  auth: { persistSession: false }
+});
 
 const ALLOWED_EXTENSIONS = new Set(['.pdf', '.docx', '.xlsx', '.jpg', '.jpeg']);
+const KEEPER_FILE = '.keep';
 
 const DEFAULT_STRUCTURE = {
   'bucket-akademik': ['Mahasiswa', 'Nilai', 'KRS', 'Transkrip'],
@@ -34,59 +45,126 @@ function normalizeRelPath(relPath) {
     .join('/');
 }
 
-function initStorage() {
-  if (!fs.existsSync(STORAGE_ROOT)) {
-    fs.mkdirSync(STORAGE_ROOT, { recursive: true });
-  }
-
-  for (const [bucketName, folders] of Object.entries(DEFAULT_STRUCTURE)) {
-    const bucketPath = path.join(STORAGE_ROOT, bucketName);
-    if (!fs.existsSync(bucketPath)) {
-      fs.mkdirSync(bucketPath, { recursive: true });
-    }
-    for (const folderName of folders) {
-      const folderPath = path.join(bucketPath, folderName);
-      if (!fs.existsSync(folderPath)) {
-        fs.mkdirSync(folderPath, { recursive: true });
-      }
-    }
-  }
+function storage() {
+  return supabase.storage.from(SUPABASE_BUCKET);
 }
 
-function getBucketSize(dirPath) {
-  if (!fs.existsSync(dirPath)) return 0;
+async function putKeeper(prefixPath) {
+  const cleanPrefix = normalizeRelPath(prefixPath);
+  const key = cleanPrefix ? `${cleanPrefix}/${KEEPER_FILE}` : KEEPER_FILE;
+  const { error } = await storage().upload(key, Buffer.from(''), {
+    contentType: 'application/octet-stream',
+    upsert: true
+  });
+  if (error) throw new Error(error.message);
+}
+
+async function listPage(prefix, limit = 1000, offset = 0) {
+  const { data, error } = await storage().list(prefix || '', {
+    limit,
+    offset,
+    sortBy: { column: 'name', order: 'asc' }
+  });
+  if (error) throw new Error(error.message);
+  return data || [];
+}
+
+async function listAllEntries(prefix) {
+  const all = [];
+  let offset = 0;
+  const limit = 1000;
+  while (true) {
+    const batch = await listPage(prefix, limit, offset);
+    all.push(...batch);
+    if (batch.length < limit) break;
+    offset += limit;
+  }
+  return all;
+}
+
+async function bucketExists(bucketName) {
+  const clean = sanitizeSegment(bucketName);
+  if (!clean) return false;
+  const rootEntries = await listPage('', 1000, 0);
+  return rootEntries.some((item) => item.name === clean && !item.id);
+}
+
+async function folderExists(bucketName, relFolder) {
+  const cleanBucket = sanitizeSegment(bucketName);
+  const cleanFolder = normalizeRelPath(relFolder);
+  if (!(await bucketExists(cleanBucket))) return false;
+  if (!cleanFolder) return true;
+
+  const parts = cleanFolder.split('/');
+  let currentPrefix = cleanBucket;
+  for (const part of parts) {
+    const entries = await listPage(currentPrefix, 1000, 0);
+    const found = entries.some((item) => item.name === part && !item.id);
+    if (!found) return false;
+    currentPrefix = `${currentPrefix}/${part}`;
+  }
+  return true;
+}
+
+async function collectAllObjectKeys(prefix) {
+  const keys = [];
+  const entries = await listAllEntries(prefix);
+
+  for (const item of entries) {
+    if (!item.id) {
+      const childPrefix = prefix ? `${prefix}/${item.name}` : item.name;
+      const nested = await collectAllObjectKeys(childPrefix);
+      keys.push(...nested);
+    } else {
+      const fullKey = prefix ? `${prefix}/${item.name}` : item.name;
+      keys.push(fullKey);
+    }
+  }
+  return keys;
+}
+
+async function getPrefixSize(prefix) {
   let total = 0;
-  for (const item of fs.readdirSync(dirPath, { withFileTypes: true })) {
-    const full = path.join(dirPath, item.name);
-    if (item.isDirectory()) total += getBucketSize(full);
-    else if (item.isFile()) total += fs.statSync(full).size;
+  const entries = await listAllEntries(prefix);
+
+  for (const item of entries) {
+    if (!item.id) {
+      const childPrefix = prefix ? `${prefix}/${item.name}` : item.name;
+      total += await getPrefixSize(childPrefix);
+    } else if (item.name !== KEEPER_FILE) {
+      total += Number(item.metadata?.size || 0);
+    }
   }
   return total;
 }
 
-function listDirectory(dirPath, bucketName, relFolder) {
+async function listDirectory(bucketName, relFolder) {
+  const cleanBucket = sanitizeSegment(bucketName);
+  const cleanFolder = normalizeRelPath(relFolder);
+  const prefix = cleanFolder ? `${cleanBucket}/${cleanFolder}` : cleanBucket;
+
+  const entries = await listAllEntries(prefix);
   const folders = [];
   const files = [];
   let totalBytes = 0;
 
-  for (const item of fs.readdirSync(dirPath, { withFileTypes: true })) {
-    const full = path.join(dirPath, item.name);
-    if (item.isDirectory()) {
-      const childRel = relFolder ? `${relFolder}/${item.name}` : item.name;
+  for (const item of entries) {
+    if (!item.id) {
+      const childRel = cleanFolder ? `${cleanFolder}/${item.name}` : item.name;
       folders.push({ name: item.name, path: childRel });
-    } else if (item.isFile()) {
-      const stat = fs.statSync(full);
-      totalBytes += stat.size;
+    } else if (item.name !== KEEPER_FILE) {
+      const size = Number(item.metadata?.size || 0);
+      totalBytes += size;
       const encodedParts = [
-        encodeURIComponent(bucketName),
-        ...(relFolder ? relFolder.split('/').map(encodeURIComponent) : []),
+        encodeURIComponent(cleanBucket),
+        ...(cleanFolder ? cleanFolder.split('/').map(encodeURIComponent) : []),
         encodeURIComponent(item.name)
       ];
       files.push({
         name: item.name,
-        size: stat.size,
-        folder: relFolder || '',
-        modifiedAt: stat.mtime,
+        size,
+        folder: cleanFolder || '',
+        modifiedAt: item.updated_at || item.created_at || null,
         url: `/files/${encodedParts.join('/')}`
       });
     }
@@ -95,126 +173,181 @@ function listDirectory(dirPath, bucketName, relFolder) {
   return { folders, files, totalBytes };
 }
 
-function searchRecursive(dirPath, bucketName, relFolder, keyword, matches) {
-  if (!fs.existsSync(dirPath)) return;
-  for (const item of fs.readdirSync(dirPath, { withFileTypes: true })) {
-    const full = path.join(dirPath, item.name);
+async function searchRecursive(prefix, bucketName, relFolder, keyword, matches) {
+  const entries = await listAllEntries(prefix);
+
+  for (const item of entries) {
     const childRel = relFolder ? `${relFolder}/${item.name}` : item.name;
-    if (item.isDirectory()) {
-      searchRecursive(full, bucketName, childRel, keyword, matches);
-    } else if (item.isFile() && item.name.toLowerCase().includes(keyword)) {
-      const stat = fs.statSync(full);
+    if (!item.id) {
+      await searchRecursive(`${prefix}/${item.name}`, bucketName, childRel, keyword, matches);
+    } else if (item.name !== KEEPER_FILE && item.name.toLowerCase().includes(keyword)) {
+      const parts = childRel.split('/');
+      const fileName = parts[parts.length - 1];
+      const folderPart = parts.slice(0, -1).join('/');
       const encodedParts = [
         encodeURIComponent(bucketName),
-        ...(relFolder ? relFolder.split('/').map(encodeURIComponent) : []),
-        encodeURIComponent(item.name)
+        ...childRel.split('/').map(encodeURIComponent)
       ];
       matches.push({
         bucket: bucketName,
-        folder: relFolder || '(root)',
-        name: item.name,
-        size: stat.size,
+        folder: folderPart || '(root)',
+        name: fileName,
+        size: Number(item.metadata?.size || 0),
         url: `/files/${encodedParts.join('/')}`
       });
     }
   }
 }
 
-initStorage();
+async function initStorage() {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return;
+
+  for (const [bucketName, folders] of Object.entries(DEFAULT_STRUCTURE)) {
+    const cleanBucket = sanitizeSegment(bucketName);
+    if (!(await bucketExists(cleanBucket))) {
+      await putKeeper(cleanBucket);
+    }
+    for (const folderName of folders) {
+      const cleanFolder = sanitizeSegment(folderName);
+      if (!(await folderExists(cleanBucket, cleanFolder))) {
+        await putKeeper(`${cleanBucket}/${cleanFolder}`);
+      }
+    }
+  }
+}
 
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
-app.use('/files', express.static(STORAGE_ROOT));
 
-app.get('/api/buckets', (req, res) => {
-  const dirs = fs
-    .readdirSync(STORAGE_ROOT, { withFileTypes: true })
-    .filter((d) => d.isDirectory());
+app.get('/files/*', async (req, res, next) => {
+  try {
+    const rawWildcard = req.params[0] || '';
+    const segments = rawWildcard
+      .split('/')
+      .map((s) => sanitizeSegment(decodeURIComponent(s)))
+      .filter(Boolean);
 
-  let totalBytes = 0;
-  const buckets = dirs.map((d) => {
-    const size = getBucketSize(path.join(STORAGE_ROOT, d.name));
-    totalBytes += size;
-    return { name: d.name, size };
-  });
+    if (segments.length < 2) {
+      return res.status(400).json({ error: 'Jalur file tidak valid.' });
+    }
 
-  res.json({ buckets, totalBytes });
+    const objectKey = segments.join('/');
+    const { data, error } = await storage().download(objectKey);
+    if (error || !data) {
+      return res.status(404).json({ error: 'File tidak ditemukan.' });
+    }
+
+    const arrayBuffer = await data.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+    if (data.type) res.type(data.type);
+    res.send(buffer);
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.post('/api/buckets', (req, res) => {
-  const name = sanitizeSegment(req.body.name);
-  if (!name) return res.status(400).json({ error: 'Nama bucket tidak boleh kosong.' });
+app.get('/api/buckets', async (req, res, next) => {
+  try {
+    await initStorage();
+    const rootEntries = await listAllEntries('');
+    const bucketDirs = rootEntries.filter((d) => !d.id);
 
-  const target = path.join(STORAGE_ROOT, name);
-  if (fs.existsSync(target)) return res.status(409).json({ error: 'Bucket sudah ada.' });
+    let totalBytes = 0;
+    const buckets = [];
+    for (const d of bucketDirs) {
+      const size = await getPrefixSize(d.name);
+      totalBytes += size;
+      buckets.push({ name: d.name, size });
+    }
 
-  fs.mkdirSync(target, { recursive: true });
-  res.status(201).json({ name });
+    res.json({ buckets, totalBytes });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.delete('/api/buckets/:bucket', (req, res) => {
-  const bucket = sanitizeSegment(req.params.bucket);
-  const target = path.join(STORAGE_ROOT, bucket);
-  if (!fs.existsSync(target)) return res.status(404).json({ error: 'Bucket tidak ditemukan.' });
+app.post('/api/buckets', async (req, res, next) => {
+  try {
+    const name = sanitizeSegment(req.body.name);
+    if (!name) return res.status(400).json({ error: 'Nama bucket tidak boleh kosong.' });
 
-  fs.rmSync(target, { recursive: true, force: true });
-  res.json({ deleted: bucket });
+    if (await bucketExists(name)) {
+      return res.status(409).json({ error: 'Bucket sudah ada.' });
+    }
+
+    await putKeeper(name);
+    res.status(201).json({ name });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.get('/api/buckets/:bucket/contents', (req, res) => {
-  const bucket = sanitizeSegment(req.params.bucket);
-  const relFolder = normalizeRelPath(req.query.folder);
-  const bucketPath = path.join(STORAGE_ROOT, bucket);
+app.delete('/api/buckets/:bucket', async (req, res, next) => {
+  try {
+    const bucket = sanitizeSegment(req.params.bucket);
+    if (!(await bucketExists(bucket))) {
+      return res.status(404).json({ error: 'Bucket tidak ditemukan.' });
+    }
 
-  if (!fs.existsSync(bucketPath)) return res.status(404).json({ error: 'Bucket tidak ditemukan.' });
+    const keys = await collectAllObjectKeys(bucket);
+    if (keys.length > 0) {
+      const { error } = await storage().remove(keys);
+      if (error) return res.status(500).json({ error: error.message });
+    }
 
-  const resolvedTarget = path.resolve(bucketPath, relFolder);
-  if (!resolvedTarget.startsWith(path.resolve(bucketPath))) {
-    return res.status(400).json({ error: 'Jalur folder tidak valid.' });
+    res.json({ deleted: bucket });
+  } catch (err) {
+    next(err);
   }
-  if (!fs.existsSync(resolvedTarget)) {
-    return res.status(404).json({ error: 'Folder tidak ditemukan.' });
-  }
-
-  const data = listDirectory(resolvedTarget, bucket, relFolder);
-  res.json({ bucket, folder: relFolder, ...data });
 });
 
-app.post('/api/buckets/:bucket/folders', (req, res) => {
-  const bucket = sanitizeSegment(req.params.bucket);
-  const parentFolder = normalizeRelPath(req.body.parentFolder);
-  const folderName = sanitizeSegment(req.body.folderName);
+app.get('/api/buckets/:bucket/contents', async (req, res, next) => {
+  try {
+    const bucket = sanitizeSegment(req.params.bucket);
+    const relFolder = normalizeRelPath(req.query.folder);
 
-  if (!folderName) return res.status(400).json({ error: 'Nama folder wajib diisi.' });
+    if (!(await bucketExists(bucket))) {
+      return res.status(404).json({ error: 'Bucket tidak ditemukan.' });
+    }
+    if (!(await folderExists(bucket, relFolder))) {
+      return res.status(404).json({ error: 'Folder tidak ditemukan.' });
+    }
 
-  const bucketPath = path.join(STORAGE_ROOT, bucket);
-  if (!fs.existsSync(bucketPath)) return res.status(404).json({ error: 'Bucket tidak ditemukan.' });
-
-  const newFolderPath = path.resolve(bucketPath, parentFolder, folderName);
-  if (!newFolderPath.startsWith(path.resolve(bucketPath))) {
-    return res.status(400).json({ error: 'Jalur folder tidak valid.' });
+    const data = await listDirectory(bucket, relFolder);
+    res.json({ bucket, folder: relFolder, ...data });
+  } catch (err) {
+    next(err);
   }
-  if (fs.existsSync(newFolderPath)) {
-    return res.status(409).json({ error: 'Folder sudah ada.' });
-  }
+});
 
-  fs.mkdirSync(newFolderPath, { recursive: true });
-  res.status(201).json({ folder: folderName });
+app.post('/api/buckets/:bucket/folders', async (req, res, next) => {
+  try {
+    const bucket = sanitizeSegment(req.params.bucket);
+    const parentFolder = normalizeRelPath(req.body.parentFolder);
+    const folderName = sanitizeSegment(req.body.folderName);
+
+    if (!folderName) return res.status(400).json({ error: 'Nama folder wajib diisi.' });
+    if (!(await bucketExists(bucket))) {
+      return res.status(404).json({ error: 'Bucket tidak ditemukan.' });
+    }
+    if (parentFolder && !(await folderExists(bucket, parentFolder))) {
+      return res.status(404).json({ error: 'Folder induk tidak ditemukan.' });
+    }
+
+    const targetRel = parentFolder ? `${parentFolder}/${folderName}` : folderName;
+    if (await folderExists(bucket, targetRel)) {
+      return res.status(409).json({ error: 'Folder sudah ada.' });
+    }
+
+    await putKeeper(`${bucket}/${targetRel}`);
+    res.status(201).json({ folder: folderName });
+  } catch (err) {
+    next(err);
+  }
 });
 
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: (req, file, cb) => {
-      const bucket = sanitizeSegment(req.params.bucket);
-      const relFolder = normalizeRelPath(req.body.folder);
-      const dest = path.resolve(STORAGE_ROOT, bucket, relFolder);
-      if (!fs.existsSync(dest)) fs.mkdirSync(dest, { recursive: true });
-      cb(null, dest);
-    },
-    filename: (req, file, cb) => {
-      cb(null, sanitizeSegment(file.originalname));
-    }
-  }),
+  storage: multer.memoryStorage(),
   fileFilter: (req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     if (!ALLOWED_EXTENSIONS.has(ext)) {
@@ -224,32 +357,65 @@ const upload = multer({
   }
 });
 
-app.post('/api/buckets/:bucket/upload', upload.array('files'), (req, res) => {
-  res.json({
-    uploaded: (req.files || []).map((f) => f.filename)
-  });
+app.post('/api/buckets/:bucket/upload', upload.array('files'), async (req, res, next) => {
+  try {
+    const bucket = sanitizeSegment(req.params.bucket);
+    const relFolder = normalizeRelPath(req.body.folder);
+
+    if (!(await bucketExists(bucket))) {
+      return res.status(404).json({ error: 'Bucket tidak ditemukan.' });
+    }
+    if (relFolder && !(await folderExists(bucket, relFolder))) {
+      return res.status(404).json({ error: 'Folder tidak ditemukan.' });
+    }
+
+    const uploadedNames = [];
+    for (const file of req.files || []) {
+      const safeName = sanitizeSegment(file.originalname);
+      const prefix = relFolder ? `${bucket}/${relFolder}` : bucket;
+      const objectKey = `${prefix}/${safeName}`;
+
+      const { error } = await storage().upload(objectKey, file.buffer, {
+        contentType: file.mimetype || 'application/octet-stream',
+        upsert: true
+      });
+      if (error) return res.status(500).json({ error: error.message });
+      uploadedNames.push(safeName);
+    }
+
+    res.json({ uploaded: uploadedNames });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.get('/api/search', (req, res) => {
-  const keyword = String(req.query.q || '').trim().toLowerCase();
-  if (!keyword) return res.json({ query: '', results: [] });
+app.get('/api/search', async (req, res, next) => {
+  try {
+    const keyword = String(req.query.q || '').trim().toLowerCase();
+    if (!keyword) return res.json({ query: '', results: [] });
 
-  const matches = [];
-  const buckets = fs
-    .readdirSync(STORAGE_ROOT, { withFileTypes: true })
-    .filter((d) => d.isDirectory());
+    const matches = [];
+    const rootEntries = await listAllEntries('');
+    const bucketDirs = rootEntries.filter((d) => !d.id);
 
-  for (const b of buckets) {
-    searchRecursive(path.join(STORAGE_ROOT, b.name), b.name, '', keyword, matches);
+    for (const b of bucketDirs) {
+      await searchRecursive(b.name, b.name, '', keyword, matches);
+    }
+
+    res.json({ query: keyword, results: matches });
+  } catch (err) {
+    next(err);
   }
-
-  res.json({ query: keyword, results: matches });
 });
 
 app.use((err, req, res, next) => {
   res.status(400).json({ error: err.message || 'Permintaan tidak dapat diproses.' });
 });
 
-app.listen(PORT, () => {
-  console.log(`Server Bucket Storage aktif di http://localhost:${PORT}`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`Server Bucket Storage aktif di http://localhost:${PORT}`);
+  });
+}
+
+module.exports = app;

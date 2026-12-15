@@ -8,6 +8,7 @@
 body {
   background: #f4f7f5;
   color: #1f2937;
+  overflow-x: hidden;
 }
 
 .app-shell {
@@ -17,6 +18,7 @@ body {
 
 .sidebar {
   width: 260px;
+  flex-shrink: 0;
   background: #ffffff;
   border-right: 1px solid #e5e7eb;
   padding: 20px;
@@ -48,10 +50,12 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   padding: 10px 12px;
   border-radius: 8px;
   cursor: pointer;
   font-size: 0.9rem;
+  word-break: break-word;
 }
 
 .bucket-item:hover {
@@ -73,6 +77,7 @@ body {
 
 .workspace {
   flex: 1;
+  min-width: 0;
   padding: 24px;
   display: flex;
   flex-direction: column;
@@ -89,14 +94,17 @@ body {
 
 .location-info {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .bucket-title {
   font-size: 1.15rem;
   font-weight: 700;
   color: #111827;
+  word-break: break-word;
 }
 
 .folder-path {
@@ -104,6 +112,7 @@ body {
   color: #2563eb;
   cursor: pointer;
   text-decoration: underline;
+  word-break: break-all;
 }
 
 .toolbar-actions {
@@ -128,6 +137,7 @@ body {
   font-weight: 500;
   cursor: pointer;
   border: 1px solid transparent;
+  white-space: nowrap;
 }
 
 .btn-sm {
@@ -176,6 +186,7 @@ body {
   background: #ffffff;
   color: #4b5563;
   font-size: 0.92rem;
+  overflow-wrap: anywhere;
 }
 
 .drop-zone.dragover {
@@ -196,6 +207,7 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   margin-bottom: 12px;
 }
 
@@ -223,6 +235,7 @@ body {
   flex-direction: column;
   gap: 6px;
   background: #ffffff;
+  overflow-wrap: anywhere;
 }
 
 .folder-card {
@@ -254,8 +267,68 @@ body {
   padding: 8px 0;
   border-bottom: 1px solid #f1f5f9;
   font-size: 0.9rem;
+  overflow-wrap: anywhere;
 }
 
 .hidden {
   display: none;
+}
+
+/* Responsif untuk layar HP */
+@media (max-width: 768px) {
+  .app-shell {
+    flex-direction: column;
+    min-height: auto;
+  }
+
+  .sidebar {
+    width: 100%;
+    border-right: none;
+    border-bottom: 1px solid #e5e7eb;
+    padding: 16px;
+    gap: 10px;
+  }
+
+  .bucket-list {
+    gap: 4px;
+  }
+
+  .workspace {
+    padding: 16px;
+    gap: 14px;
+  }
+
+  .toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .toolbar-actions {
+    width: 100%;
+  }
+
+  .toolbar-actions input[type="search"] {
+    flex: 1 1 100%;
+    min-width: 0;
+    width: 100%;
+  }
+
+  .toolbar-actions .btn {
+    flex: 1 1 auto;
+    text-align: center;
+  }
+
+  .drop-zone {
+    padding: 14px 12px;
+    font-size: 0.86rem;
+  }
+
+  .panel {
+    padding: 16px;
+    min-height: 200px;
+  }
+
+  .items-grid {
+    grid-template-columns: 1fr;
+  }
 }

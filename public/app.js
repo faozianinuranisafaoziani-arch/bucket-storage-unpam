@@ -1,6 +1,7 @@
 let activeBucket = 'bucket-akademik';
 let activeFolder = '';
 let contentsController = null;
+const contentsCache = new Map();
 
 const bucketListEl = document.getElementById('bucketList');
 const usageSummaryEl = document.getElementById('usageSummary');
@@ -22,6 +23,10 @@ function formatBytes(bytes) {
   return `${idx === 0 ? val : val.toFixed(1)} ${units[idx]}`;
 }
 
+function getCacheKey(bucket, folder) {
+  return `${bucket}::${folder || ''}`;
+}
+
 function updateHeaderInfo() {
   activeBucketEl.textContent = activeBucket || '(Tidak ada bucket)';
   activePathEl.textContent = activeFolder ? `/${activeFolder}/` : '/';
@@ -35,6 +40,44 @@ function highlightActiveBucket() {
   items.forEach((el) => {
     el.classList.toggle('active', el.dataset.bucket === activeBucket);
   });
+}
+
+function renderDirectoryData(data) {
+  if (!data.folders.length && !data.files.length) {
+    browserContentEl.innerHTML = `<div class="empty-box">Folder ini kosong. Unggah file atau buat folder baru.</div>`;
+    return;
+  }
+
+  const grid = document.createElement('div');
+  grid.className = 'items-grid';
+
+  for (const folder of data.folders) {
+    const card = document.createElement('div');
+    card.className = 'item-card folder-card';
+    card.innerHTML = `
+      <strong>Folder: ${folder.name}</strong>
+      <span class="item-meta">Direktori</span>
+    `;
+    card.addEventListener('click', () => {
+      activeFolder = folder.path;
+      fetchContents();
+    });
+    grid.appendChild(card);
+  }
+
+  for (const file of data.files) {
+    const card = document.createElement('div');
+    card.className = 'item-card';
+    card.innerHTML = `
+      <strong>${file.name}</strong>
+      <span class="item-meta">${formatBytes(file.size)}</span>
+      <a class="item-link" href="${file.url}" target="_blank" rel="noopener">Buka / Unduh file</a>
+    `;
+    grid.appendChild(card);
+  }
+
+  browserContentEl.innerHTML = '';
+  browserContentEl.appendChild(grid);
 }
 
 async function fetchBuckets() {
@@ -54,13 +97,12 @@ async function fetchBuckets() {
     li.innerHTML = `<span>${b.name}</span><span>${formatBytes(b.size)}</span>`;
     li.addEventListener('click', () => {
       if (activeBucket === b.name && !activeFolder) {
-        fetchContents();
+        fetchContents({ forceNetwork: true });
         return;
       }
       activeBucket = b.name;
       activeFolder = '';
       highlightActiveBucket();
-      updateHeaderInfo();
       fetchContents();
     });
     bucketListEl.appendChild(li);
@@ -69,7 +111,7 @@ async function fetchBuckets() {
   usageSummaryEl.textContent = `Total terpakai ${formatBytes(data.totalBytes)} di ${data.buckets.length} bucket`;
 }
 
-async function fetchContents() {
+async function fetchContents({ forceNetwork = false } = {}) {
   updateHeaderInfo();
 
   if (!activeBucket) {
@@ -77,12 +119,19 @@ async function fetchContents() {
     return;
   }
 
+  const cacheKey = getCacheKey(activeBucket, activeFolder);
+  const cached = !forceNetwork ? contentsCache.get(cacheKey) : null;
+
+  if (cached) {
+    renderDirectoryData(cached);
+  } else {
+    browserContentEl.innerHTML = `<div class="empty-box">Memuat isi ${activeBucket}...</div>`;
+  }
+
   if (contentsController) {
     contentsController.abort();
   }
   contentsController = new AbortController();
-
-  browserContentEl.innerHTML = `<div class="empty-box">Memuat isi ${activeBucket}...</div>`;
 
   try {
     const url = `/api/buckets/${encodeURIComponent(activeBucket)}/contents?folder=${encodeURIComponent(activeFolder)}`;
@@ -90,48 +139,19 @@ async function fetchContents() {
     const data = await res.json();
 
     if (!res.ok) {
-      browserContentEl.innerHTML = `<div class="empty-box">${data.error || 'Gagal memuat isi folder.'}</div>`;
+      if (!cached) {
+        browserContentEl.innerHTML = `<div class="empty-box">${data.error || 'Gagal memuat isi folder.'}</div>`;
+      }
       return;
     }
 
-    if (!data.folders.length && !data.files.length) {
-      browserContentEl.innerHTML = `<div class="empty-box">Folder ini kosong. Unggah file atau buat folder baru.</div>`;
-      return;
-    }
-
-    const grid = document.createElement('div');
-    grid.className = 'items-grid';
-
-    for (const folder of data.folders) {
-      const card = document.createElement('div');
-      card.className = 'item-card folder-card';
-      card.innerHTML = `
-        <strong>Folder: ${folder.name}</strong>
-        <span class="item-meta">Direktori</span>
-      `;
-      card.addEventListener('click', () => {
-        activeFolder = folder.path;
-        fetchContents();
-      });
-      grid.appendChild(card);
-    }
-
-    for (const file of data.files) {
-      const card = document.createElement('div');
-      card.className = 'item-card';
-      card.innerHTML = `
-        <strong>${file.name}</strong>
-        <span class="item-meta">${formatBytes(file.size)}</span>
-        <a class="item-link" href="${file.url}" target="_blank" rel="noopener">Buka / Unduh file</a>
-      `;
-      grid.appendChild(card);
-    }
-
-    browserContentEl.innerHTML = '';
-    browserContentEl.appendChild(grid);
+    contentsCache.set(cacheKey, data);
+    renderDirectoryData(data);
   } catch (err) {
     if (err.name === 'AbortError') return;
-    browserContentEl.innerHTML = `<div class="empty-box">Terjadi gangguan jaringan saat memuat data.</div>`;
+    if (!cached) {
+      browserContentEl.innerHTML = `<div class="empty-box">Terjadi gangguan jaringan saat memuat data.</div>`;
+    }
   }
 }
 
@@ -158,6 +178,7 @@ async function handleUpload(fileList) {
     return;
   }
   fileInputEl.value = '';
+  contentsCache.clear();
   await refreshView();
 }
 
@@ -173,6 +194,7 @@ document.getElementById('btnCreateBucket').addEventListener('click', async () =>
   const data = await res.json();
   if (!res.ok) return alert(data.error);
 
+  contentsCache.clear();
   activeBucket = data.name;
   activeFolder = '';
   await refreshView();
@@ -189,6 +211,7 @@ document.getElementById('btnDeleteBucket').addEventListener('click', async () =>
   const data = await res.json();
   if (!res.ok) return alert(data.error);
 
+  contentsCache.clear();
   activeBucket = '';
   activeFolder = '';
   await refreshView();
@@ -207,7 +230,8 @@ document.getElementById('btnNewFolder').addEventListener('click', async () => {
   const data = await res.json();
   if (!res.ok) return alert(data.error);
 
-  await fetchContents();
+  contentsCache.delete(getCacheKey(activeBucket, activeFolder));
+  await fetchContents({ forceNetwork: true });
 });
 
 document.getElementById('btnUploadFile').addEventListener('click', () => {
@@ -278,7 +302,7 @@ document.getElementById('btnClearSearch').addEventListener('click', () => {
 
 async function refreshView() {
   await fetchBuckets();
-  await fetchContents();
+  await fetchContents({ forceNetwork: true });
 }
 
 refreshView();

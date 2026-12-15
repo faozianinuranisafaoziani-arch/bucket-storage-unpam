@@ -29,6 +29,8 @@ const DEFAULT_STRUCTURE = {
   'bucket-arsip': ['Semester', 'Mahasiswa', 'Administrasi']
 };
 
+let defaultSeeded = false;
+
 function sanitizeSegment(raw) {
   return String(raw || '')
     .trim()
@@ -91,18 +93,17 @@ async function bucketExists(bucketName) {
 async function folderExists(bucketName, relFolder) {
   const cleanBucket = sanitizeSegment(bucketName);
   const cleanFolder = normalizeRelPath(relFolder);
-  if (!(await bucketExists(cleanBucket))) return false;
-  if (!cleanFolder) return true;
+  if (!cleanFolder) return bucketExists(cleanBucket);
 
   const parts = cleanFolder.split('/');
-  let currentPrefix = cleanBucket;
-  for (const part of parts) {
-    const entries = await listPage(currentPrefix, 1000, 0);
-    const found = entries.some((item) => item.name === part && !item.id);
-    if (!found) return false;
-    currentPrefix = `${currentPrefix}/${part}`;
-  }
-  return true;
+  const parentParts = parts.slice(0, -1);
+  const targetName = parts[parts.length - 1];
+  const parentPrefix = parentParts.length
+    ? `${cleanBucket}/${parentParts.join('/')}`
+    : cleanBucket;
+
+  const entries = await listAllEntries(parentPrefix);
+  return entries.some((item) => item.name === targetName && !item.id);
 }
 
 async function collectAllObjectKeys(prefix) {
@@ -137,12 +138,7 @@ async function getPrefixSize(prefix) {
   return total;
 }
 
-async function listDirectory(bucketName, relFolder) {
-  const cleanBucket = sanitizeSegment(bucketName);
-  const cleanFolder = normalizeRelPath(relFolder);
-  const prefix = cleanFolder ? `${cleanBucket}/${cleanFolder}` : cleanBucket;
-
-  const entries = await listAllEntries(prefix);
+function parseEntriesToDirectory(entries, cleanBucket, cleanFolder) {
   const folders = [];
   const files = [];
   let totalBytes = 0;
@@ -198,20 +194,32 @@ async function searchRecursive(prefix, bucketName, relFolder, keyword, matches) 
   }
 }
 
-async function initStorage() {
-  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return;
+async function ensureDefaultStructure() {
+  if (defaultSeeded || !SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return;
+  defaultSeeded = true;
 
-  for (const [bucketName, folders] of Object.entries(DEFAULT_STRUCTURE)) {
-    const cleanBucket = sanitizeSegment(bucketName);
-    if (!(await bucketExists(cleanBucket))) {
-      await putKeeper(cleanBucket);
-    }
-    for (const folderName of folders) {
-      const cleanFolder = sanitizeSegment(folderName);
-      if (!(await folderExists(cleanBucket, cleanFolder))) {
-        await putKeeper(`${cleanBucket}/${cleanFolder}`);
+  try {
+    const rootEntries = await listAllEntries('');
+    const existingBuckets = new Set(rootEntries.filter((i) => !i.id).map((i) => i.name));
+
+    for (const [bucketName, folders] of Object.entries(DEFAULT_STRUCTURE)) {
+      const cleanBucket = sanitizeSegment(bucketName);
+      if (!existingBuckets.has(cleanBucket)) {
+        await putKeeper(cleanBucket);
+      }
+      const subEntries = await listAllEntries(cleanBucket);
+      const existingFolders = new Set(subEntries.filter((i) => !i.id).map((i) => i.name));
+
+      for (const folderName of folders) {
+        const cleanFolder = sanitizeSegment(folderName);
+        if (!existingFolders.has(cleanFolder)) {
+          await putKeeper(`${cleanBucket}/${cleanFolder}`);
+        }
       }
     }
+  } catch (err) {
+    defaultSeeded = false;
+    throw err;
   }
 }
 
@@ -247,18 +255,19 @@ app.get('/files/*', async (req, res, next) => {
 
 app.get('/api/buckets', async (req, res, next) => {
   try {
-    await initStorage();
+    await ensureDefaultStructure();
     const rootEntries = await listAllEntries('');
     const bucketDirs = rootEntries.filter((d) => !d.id);
 
     let totalBytes = 0;
-    const buckets = [];
-    for (const d of bucketDirs) {
-      const size = await getPrefixSize(d.name);
-      totalBytes += size;
-      buckets.push({ name: d.name, size });
-    }
+    const buckets = await Promise.all(
+      bucketDirs.map(async (d) => {
+        const size = await getPrefixSize(d.name);
+        return { name: d.name, size };
+      })
+    );
 
+    totalBytes = buckets.reduce((acc, b) => acc + b.size, 0);
     res.json({ buckets, totalBytes });
   } catch (err) {
     next(err);
@@ -304,15 +313,21 @@ app.get('/api/buckets/:bucket/contents', async (req, res, next) => {
   try {
     const bucket = sanitizeSegment(req.params.bucket);
     const relFolder = normalizeRelPath(req.query.folder);
+    const prefix = relFolder ? `${bucket}/${relFolder}` : bucket;
 
-    if (!(await bucketExists(bucket))) {
-      return res.status(404).json({ error: 'Bucket tidak ditemukan.' });
-    }
-    if (!(await folderExists(bucket, relFolder))) {
-      return res.status(404).json({ error: 'Folder tidak ditemukan.' });
+    const entries = await listAllEntries(prefix);
+
+    if (entries.length === 0) {
+      if (relFolder) {
+        if (!(await folderExists(bucket, relFolder))) {
+          return res.status(404).json({ error: 'Folder tidak ditemukan.' });
+        }
+      } else if (!(await bucketExists(bucket))) {
+        return res.status(404).json({ error: 'Bucket tidak ditemukan.' });
+      }
     }
 
-    const data = await listDirectory(bucket, relFolder);
+    const data = parseEntriesToDirectory(entries, bucket, relFolder);
     res.json({ bucket, folder: relFolder, ...data });
   } catch (err) {
     next(err);
